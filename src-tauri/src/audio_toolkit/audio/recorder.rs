@@ -15,12 +15,20 @@ use cpal::{
 use crate::audio_toolkit::{
     audio::{AudioVisualiser, FrameResampler},
     constants,
-    vad::{self, VadFrame},
+    vad,
     VoiceActivityDetector,
 };
 
+/// Upper bound on the rolling pre-roll buffer (3 s of 16 kHz mono audio). The
+/// consumer continuously retains the most recent audio up to this size while the
+/// stream is open, so a record-start can prepend it (see `Cmd::Start`).
+const PREROLL_CAP_SAMPLES: usize = constants::WHISPER_SAMPLE_RATE as usize * 3;
+
 enum Cmd {
-    Start,
+    /// Begin a recording. `preroll` is the number of leading 16 kHz samples to
+    /// prepend from the rolling pre-roll buffer (audio captured just before the
+    /// keypress, covering cold-start / arm latency).
+    Start { preroll: usize },
     Stop(mpsc::Sender<Vec<f32>>),
     Shutdown,
 }
@@ -195,9 +203,9 @@ impl AudioRecorder {
         }
     }
 
-    pub fn start(&self) -> Result<(), Box<dyn std::error::Error>> {
+    pub fn start(&self, preroll: usize) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(tx) = &self.cmd_tx {
-            tx.send(Cmd::Start)?;
+            tx.send(Cmd::Start { preroll })?;
         }
         Ok(())
     }
@@ -394,7 +402,13 @@ mod tests {
 
 fn run_consumer(
     in_sample_rate: u32,
-    vad: Option<Arc<Mutex<Box<dyn vad::VoiceActivityDetector>>>>,
+    // The VAD is intentionally NOT used to gate the recording. This is
+    // push-to-talk: the user explicitly delimits the utterance with a keypress,
+    // so every captured sample is wanted. Gating with a VAD silently drops quiet
+    // onsets / trail-offs (and, on a misfire, whole clips), which is the root
+    // cause of "beginning/last sentence missing". The instance is kept wired for
+    // possible future use (e.g. trimming) but never discards audio here.
+    _vad: Option<Arc<Mutex<Box<dyn vad::VoiceActivityDetector>>>>,
     sample_rx: mpsc::Receiver<AudioChunk>,
     cmd_rx: mpsc::Receiver<Cmd>,
     level_cb: Option<Arc<dyn Fn(Vec<f32>) + Send + Sync + 'static>>,
@@ -409,6 +423,12 @@ fn run_consumer(
     let mut processed_samples = Vec::<f32>::new();
     let mut recording = false;
 
+    // Rolling pre-roll buffer. While the stream is open we always retain the most
+    // recent audio (capped at PREROLL_CAP_SAMPLES), even when not recording, so a
+    // record-start can prepend it. This recovers speech spoken in the cold-start /
+    // arm-latency window right before/around the keypress.
+    let mut preroll = Vec::<f32>::new();
+
     // ---------- spectrum visualisation setup ---------------------------- //
     const BUCKETS: usize = 16;
     const WINDOW_SIZE: usize = 512;
@@ -420,24 +440,16 @@ fn run_consumer(
         4000.0, // vocal_max_hz
     );
 
-    fn handle_frame(
-        samples: &[f32],
-        recording: bool,
-        vad: &Option<Arc<Mutex<Box<dyn vad::VoiceActivityDetector>>>>,
-        out_buf: &mut Vec<f32>,
-    ) {
-        if !recording {
-            return;
+    // Ingest one resampled 16 kHz frame: always feed the rolling pre-roll, and
+    // when recording also append it verbatim to the output (no VAD gating).
+    fn ingest(frame: &[f32], recording: bool, preroll: &mut Vec<f32>, out_buf: &mut Vec<f32>) {
+        preroll.extend_from_slice(frame);
+        if preroll.len() > PREROLL_CAP_SAMPLES {
+            let excess = preroll.len() - PREROLL_CAP_SAMPLES;
+            preroll.drain(0..excess);
         }
-
-        if let Some(vad_arc) = vad {
-            let mut det = vad_arc.lock().unwrap();
-            match det.push_frame(samples).unwrap_or(VadFrame::Speech(samples)) {
-                VadFrame::Speech(buf) => out_buf.extend_from_slice(buf),
-                VadFrame::Noise => {}
-            }
-        } else {
-            out_buf.extend_from_slice(samples);
+        if recording {
+            out_buf.extend_from_slice(frame);
         }
     }
 
@@ -459,22 +471,25 @@ fn run_consumer(
             }
         }
 
-        // ---------- existing pipeline ------------------------------------ //
+        // ---------- capture pipeline ------------------------------------- //
         frame_resampler.push(&raw, &mut |frame: &[f32]| {
-            handle_frame(frame, recording, &vad, &mut processed_samples)
+            ingest(frame, recording, &mut preroll, &mut processed_samples)
         });
 
         // non-blocking check for a command
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
-                Cmd::Start => {
+                Cmd::Start { preroll: preroll_samples } => {
                     stop_flag.store(false, Ordering::Relaxed);
                     processed_samples.clear();
+                    // Seed the recording with the most recent pre-roll audio
+                    // (capped to what is actually buffered).
+                    let take = preroll_samples.min(preroll.len());
+                    if take > 0 {
+                        processed_samples.extend_from_slice(&preroll[preroll.len() - take..]);
+                    }
                     recording = true;
                     visualizer.reset();
-                    if let Some(v) = &vad {
-                        v.lock().unwrap().reset();
-                    }
                 }
                 Cmd::Stop(reply_tx) => {
                     recording = false;
@@ -488,7 +503,7 @@ fn run_consumer(
                         match sample_rx.recv_timeout(Duration::from_secs(2)) {
                             Ok(AudioChunk::Samples(remaining)) => {
                                 frame_resampler.push(&remaining, &mut |frame: &[f32]| {
-                                    handle_frame(frame, true, &vad, &mut processed_samples)
+                                    ingest(frame, true, &mut preroll, &mut processed_samples)
                                 });
                             }
                             Ok(AudioChunk::EndOfStream) => break,
@@ -500,7 +515,7 @@ fn run_consumer(
                     }
 
                     frame_resampler.finish(&mut |frame: &[f32]| {
-                        handle_frame(frame, true, &vad, &mut processed_samples)
+                        ingest(frame, true, &mut preroll, &mut processed_samples)
                     });
 
                     let _ = reply_tx.send(std::mem::take(&mut processed_samples));

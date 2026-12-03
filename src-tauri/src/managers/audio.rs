@@ -8,7 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::Manager;
 
-const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+// How long to keep an idle microphone stream open (when lazy_stream_close is on)
+// before releasing it. Kept generously long so back-to-back dictation never pays
+// the cold-start latency that drops the first words of an utterance.
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn set_mute(mute: bool) {
     // Expected behavior:
@@ -398,8 +401,13 @@ impl AudioRecordingManager {
                 }
             }
 
+            // Number of leading samples to prepend from the recorder's rolling
+            // pre-roll buffer, recovering audio spoken just before the keypress.
+            let preroll_samples = (get_settings(&self.app_handle).pre_recording_buffer_ms as usize)
+                * (WHISPER_SAMPLE_RATE / 1000);
+
             if let Some(rec) = self.recorder.lock().unwrap().as_ref() {
-                if rec.start().is_ok() {
+                if rec.start(preroll_samples).is_ok() {
                     *self.is_recording.lock().unwrap() = true;
                     *state = RecordingState::Recording {
                         binding_id: binding_id.to_string(),

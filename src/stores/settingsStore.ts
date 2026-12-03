@@ -155,6 +155,8 @@ const settingUpdaters: {
     commands.changeWhisperGpuDevice(value as number),
   extra_recording_buffer_ms: (value) =>
     commands.changeExtraRecordingBufferSetting(value as number),
+  pre_recording_buffer_ms: (value) =>
+    commands.changePreRecordingBufferSetting(value as number),
 };
 
 export const useSettingsStore = create<SettingsStore>()(

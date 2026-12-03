@@ -409,7 +409,7 @@ pub struct AppSettings {
     pub app_language: String,
     #[serde(default)]
     pub experimental_enabled: bool,
-    #[serde(default)]
+    #[serde(default = "default_lazy_stream_close")]
     pub lazy_stream_close: bool,
     #[serde(default)]
     pub keyboard_implementation: KeyboardImplementation,
@@ -430,6 +430,8 @@ pub struct AppSettings {
     pub whisper_gpu_device: i32,
     #[serde(default)]
     pub extra_recording_buffer_ms: u64,
+    #[serde(default = "default_pre_recording_buffer_ms")]
+    pub pre_recording_buffer_ms: u64,
 }
 
 fn default_model() -> String {
@@ -438,6 +440,20 @@ fn default_model() -> String {
 
 fn default_always_on_microphone() -> bool {
     false
+}
+
+fn default_lazy_stream_close() -> bool {
+    // Keep the microphone stream warm between recordings by default so rapid
+    // back-to-back dictation never pays cold-start latency (which drops the
+    // first words of an utterance). The stream is released after an idle period.
+    true
+}
+
+fn default_pre_recording_buffer_ms() -> u64 {
+    // Prepend this much recent audio (captured while the stream was already warm)
+    // to each recording, covering the keypress / arm-latency gap so the start of
+    // speech isn't lost. Capped by the recorder's rolling buffer.
+    1000
 }
 
 fn default_translate_to_english() -> bool {
@@ -803,7 +819,7 @@ pub fn get_default_settings() -> AppSettings {
         append_trailing_space: false,
         app_language: default_app_language(),
         experimental_enabled: false,
-        lazy_stream_close: false,
+        lazy_stream_close: default_lazy_stream_close(),
         keyboard_implementation: KeyboardImplementation::default(),
         show_tray_icon: default_show_tray_icon(),
         paste_delay_ms: default_paste_delay_ms(),
@@ -814,6 +830,7 @@ pub fn get_default_settings() -> AppSettings {
         ort_accelerator: OrtAcceleratorSetting::default(),
         whisper_gpu_device: default_whisper_gpu_device(),
         extra_recording_buffer_ms: 0,
+        pre_recording_buffer_ms: default_pre_recording_buffer_ms(),
     }
 }
 
