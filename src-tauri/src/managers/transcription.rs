@@ -1,5 +1,6 @@
 use crate::audio_toolkit::{apply_custom_words, filter_transcription_output};
 use crate::managers::audio::AudioRecordingManager;
+use crate::managers::parakeet_longform;
 use crate::managers::model::{EngineType, ModelManager};
 use crate::settings::{
     get_settings, ModelUnloadTimeout, OrtAcceleratorSetting, WhisperAcceleratorSetting,
@@ -309,8 +310,16 @@ impl TranscriptionManager {
                 LoadedEngine::Whisper(engine)
             }
             EngineType::Parakeet => {
-                let engine =
-                    ParakeetModel::load(&model_path, &Quantization::Int8).map_err(|e| {
+                // Prefer full-precision weights when they are installed next to
+                // the int8 ones: on Apple Silicon FP32 is both more accurate and
+                // faster than int8 (measured on real dictations).
+                let quant = if model_path.join("encoder-model.onnx").exists() {
+                    Quantization::FP32
+                } else {
+                    Quantization::Int8
+                };
+                info!("Loading Parakeet with {:?} weights", quant);
+                let engine = ParakeetModel::load(&model_path, &quant).map_err(|e| {
                         let error_msg =
                             format!("Failed to load parakeet model {}: {}", model_id, e);
                         emit_loading_failed(&error_msg);
@@ -556,70 +565,34 @@ impl TranscriptionManager {
                                 .map_err(|e| anyhow::anyhow!("Whisper transcription failed: {}", e))
                         }
                         LoadedEngine::Parakeet(parakeet_engine) => {
-                            // Parakeet TDT 0.6B has a fixed positional-encoding budget
-                            // (~30s @ 16kHz). For longer recordings we slide a 25s
-                            // window with 1s overlap, transcribe each chunk, and
-                            // concatenate the text. Segments are dropped because
-                            // Handy only consumes `result.text` downstream.
-                            const PARAKEET_CHUNK_SAMPLES: usize = 25 * 16_000;
-                            const PARAKEET_OVERLAP_SAMPLES: usize = 16_000;
-                            const PARAKEET_MIN_TAIL_SAMPLES: usize = 8_000; // 0.5s
-
+                            // Overlapped windows merged by word timestamps, plus
+                            // repair of phrases the model silently drops; see
+                            // `parakeet_longform`.
                             let params = ParakeetParams {
-                                timestamp_granularity: Some(TimestampGranularity::Segment),
+                                timestamp_granularity: Some(TimestampGranularity::Word),
                                 ..Default::default()
                             };
-
-                            if audio.len() <= PARAKEET_CHUNK_SAMPLES {
+                            let text = parakeet_longform::transcribe(&audio, |chunk| {
                                 parakeet_engine
-                                    .transcribe_with(&audio, &params)
+                                    .transcribe_with(chunk, &params)
+                                    .map(|r| {
+                                        r.segments
+                                            .unwrap_or_default()
+                                            .into_iter()
+                                            .map(|w| parakeet_longform::TimedWord {
+                                                start: w.start,
+                                                text: w.text,
+                                            })
+                                            .collect()
+                                    })
                                     .map_err(|e| {
                                         anyhow::anyhow!("Parakeet transcription failed: {}", e)
                                     })
-                            } else {
-                                let step = PARAKEET_CHUNK_SAMPLES - PARAKEET_OVERLAP_SAMPLES;
-                                let mut combined_text = String::new();
-                                let mut start: usize = 0;
-                                let mut chunk_idx: usize = 0;
-                                while start < audio.len() {
-                                    let end =
-                                        (start + PARAKEET_CHUNK_SAMPLES).min(audio.len());
-                                    if end - start < PARAKEET_MIN_TAIL_SAMPLES {
-                                        break;
-                                    }
-                                    chunk_idx += 1;
-                                    debug!(
-                                        "Parakeet long-audio chunk {} ({}–{}s of {}s)",
-                                        chunk_idx,
-                                        start / 16_000,
-                                        end / 16_000,
-                                        audio.len() / 16_000
-                                    );
-                                    let chunk_result = parakeet_engine
-                                        .transcribe_with(&audio[start..end], &params)
-                                        .map_err(|e| {
-                                            anyhow::anyhow!(
-                                                "Parakeet transcription failed on chunk {} ({}–{}s): {}",
-                                                chunk_idx,
-                                                start / 16_000,
-                                                end / 16_000,
-                                                e
-                                            )
-                                        })?;
-                                    let trimmed = chunk_result.text.trim();
-                                    if !trimmed.is_empty() {
-                                        if !combined_text.is_empty() {
-                                            combined_text.push(' ');
-                                        }
-                                        combined_text.push_str(trimmed);
-                                    }
-                                    start += step;
-                                }
-                                Ok(transcribe_rs::TranscriptionResult {
-                                    text: combined_text,
-                                    segments: None,
-                                })
-                            }
+                            })?;
+                            Ok(transcribe_rs::TranscriptionResult {
+                                text,
+                                segments: None,
+                            })
                         }
                         LoadedEngine::Moonshine(moonshine_engine) => moonshine_engine
                             .transcribe(&audio, &TranscribeOptions::default())
@@ -904,6 +877,151 @@ impl Drop for TranscriptionManager {
             } else {
                 debug!("Idle watcher thread joined successfully");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod parakeet_chunk_tests {
+    use super::*;
+
+    // End-to-end: synthesize speech with `say`, transcribe it through the real
+    // engine via the production path. Run with: cargo test -- --ignored parakeet_chunk_tests
+    #[cfg(target_os = "macos")]
+    mod tts_roundtrip {
+        use super::*;
+        use std::path::{Path, PathBuf};
+        use std::process::Command;
+        use transcribe_rs::onnx::parakeet::{ParakeetModel, ParakeetParams, TimestampGranularity};
+        use transcribe_rs::onnx::Quantization;
+
+        fn model_dir() -> PathBuf {
+            PathBuf::from(std::env::var("HOME").unwrap()).join(
+                "Library/Application Support/com.pais.handy/models/parakeet-tdt-0.6b-v3-int8",
+            )
+        }
+
+        fn read_wav_mono_i16_as_f32(path: &Path) -> Vec<f32> {
+            let bytes = std::fs::read(path).expect("read wav");
+            assert!(
+                &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE",
+                "not a RIFF/WAVE file"
+            );
+            let mut i = 12;
+            while i + 8 <= bytes.len() {
+                let id = &bytes[i..i + 4];
+                let sz = u32::from_le_bytes([bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]])
+                    as usize;
+                let body_start = i + 8;
+                if id == b"data" {
+                    let end = (body_start + sz).min(bytes.len());
+                    return bytes[body_start..end]
+                        .chunks_exact(2)
+                        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+                        .collect();
+                }
+                i = body_start + sz + (sz & 1);
+            }
+            panic!("no data chunk in wav");
+        }
+
+        fn synthesize(text: &str, tag: &str) -> Vec<f32> {
+            let tmp = std::env::temp_dir();
+            let pid = std::process::id();
+            let aiff = tmp.join(format!("handy_tts_{pid}_{tag}.aiff"));
+            let wav = tmp.join(format!("handy_tts_{pid}_{tag}.wav"));
+            let ok = Command::new("say")
+                .args(["-r", "180", "-o"])
+                .arg(&aiff)
+                .arg("--")
+                .arg(text)
+                .status()
+                .expect("spawn say")
+                .success();
+            assert!(ok, "say failed");
+            let ok = Command::new("afconvert")
+                .args(["-f", "WAVE", "-d", "LEI16@16000", "-c", "1"])
+                .arg(&aiff)
+                .arg(&wav)
+                .status()
+                .expect("spawn afconvert")
+                .success();
+            assert!(ok, "afconvert failed");
+            let samples = read_wav_mono_i16_as_f32(&wav);
+            let _ = std::fs::remove_file(&aiff);
+            let _ = std::fs::remove_file(&wav);
+            samples
+        }
+
+        // Transcribe via the same helper production uses, with the real engine.
+        fn transcribe(samples: Vec<f32>) -> String {
+            let mut model =
+                ParakeetModel::load(&model_dir(), &Quantization::Int8).expect("load parakeet");
+            let params = ParakeetParams {
+                timestamp_granularity: Some(TimestampGranularity::Word),
+                ..Default::default()
+            };
+            parakeet_longform::transcribe(&samples, |chunk| {
+                model
+                    .transcribe_with(chunk, &params)
+                    .map(|r| {
+                        r.segments
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|w| parakeet_longform::TimedWord { start: w.start, text: w.text })
+                            .collect()
+                    })
+                    .map_err(|e| anyhow::anyhow!("{e}"))
+            })
+            .expect("transcribe")
+        }
+
+        fn normalize(s: &str) -> String {
+            s.to_lowercase()
+                .chars()
+                .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+
+        #[test]
+        #[ignore = "needs Parakeet model + say/afconvert; run with --ignored"]
+        fn short_recording_keeps_last_sentence() {
+            if !model_dir().exists() {
+                eprintln!("SKIP: parakeet model dir missing");
+                return;
+            }
+            let text =
+                "Handy converts speech to text. The very last sentence must survive transcription.";
+            let out = normalize(&transcribe(synthesize(text, "short")));
+            eprintln!("[short] transcript: {out}");
+            for w in ["last", "sentence", "must", "survive", "transcription"] {
+                assert!(out.contains(w), "last-sentence word {w:?} dropped; got: {out}");
+            }
+        }
+
+        #[test]
+        #[ignore = "needs Parakeet model + say/afconvert; run with --ignored"]
+        fn long_recording_keeps_final_distinctive_word() {
+            if !model_dir().exists() {
+                eprintln!("SKIP: parakeet model dir missing");
+                return;
+            }
+            // >25s of speech so the chunking path runs, ending on a rare word.
+            let body = "This is a long dictation used to exercise the chunking path. ".repeat(20);
+            let text = format!("{body} Finally, the closing remark mentions a rhinoceros.");
+            let samples = synthesize(&text, "long");
+            assert!(
+                samples.len() > (parakeet_longform::WINDOW_S as usize) * 16_000,
+                "audio too short to chunk ({} samples)",
+                samples.len()
+            );
+            let out = normalize(&transcribe(samples));
+            let tail = &out[out.len().saturating_sub(120)..];
+            eprintln!("[long] transcript tail: ...{tail}");
+            assert!(out.contains("rhinoceros"), "final word dropped; tail: ...{tail}");
         }
     }
 }
