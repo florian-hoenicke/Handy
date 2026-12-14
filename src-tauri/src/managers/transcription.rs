@@ -539,6 +539,7 @@ impl TranscriptionManager {
         // Perform transcription with the appropriate engine.
         // We use catch_unwind to prevent engine panics from poisoning the mutex,
         // which would make the app hang indefinitely on subsequent operations.
+        let audio_len_s = audio.len() as f32 / 16000.0;
         let result = {
             let mut engine_guard = self.lock_engine();
 
@@ -607,6 +608,14 @@ impl TranscriptionManager {
                                 ..Default::default()
                             };
                             let cancel = Arc::clone(&self.cancel_requested);
+                            // Shorten long silent pauses (reading, thinking) so
+                            // they cost no decode time; whispering is kept.
+                            let audio = parakeet_longform::compress_silence(&audio);
+                            debug!(
+                                "Silence compression: {:.1}s -> {:.1}s",
+                                audio_len_s,
+                                audio.len() as f32 / 16000.0
+                            );
                             let text = parakeet_longform::transcribe(&audio, |chunk| {
                                 if cancel.load(Ordering::SeqCst) {
                                     return Err(anyhow::anyhow!("Transcription cancelled"));

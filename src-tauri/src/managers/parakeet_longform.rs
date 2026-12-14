@@ -101,6 +101,69 @@ pub fn voiced_mask(audio: &[f32]) -> Vec<bool> {
     e.iter().map(|&x| x > thr).collect()
 }
 
+/// Pauses at least this long are shortened...
+pub const SILENCE_MIN_S: f32 = 1.5;
+/// ...to this much silence on each side of the cut (so a 10 s pause becomes
+/// 0.8 s: still a clear pause for punctuation, but no time spent decoding it).
+pub const SILENCE_KEEP_S: f32 = 0.4;
+/// A 10 ms frame counts as silent only if it is at most this far above the
+/// recording's noise floor...
+const SILENCE_ABOVE_FLOOR_DB: f32 = 18.0;
+/// ...and at least this far below its typical speech level. Whispering sits
+/// well above the floor (~25 dB in Florian's recordings), so it is kept.
+const SILENCE_BELOW_SPEECH_DB: f32 = 25.0;
+
+fn frame_db(audio: &[f32]) -> Vec<f32> {
+    audio
+        .chunks(SAMPLE_RATE / 100)
+        .map(|c| 10.0 * (c.iter().map(|x| x * x).sum::<f32>() / c.len() as f32 + 1e-12).log10())
+        .collect()
+}
+
+/// Shorten long, truly silent pauses (reading, thinking) before transcription.
+///
+/// Deliberately conservative: only runs of >= `SILENCE_MIN_S` in which *every*
+/// 10 ms frame is near the noise floor are shortened, and `SILENCE_KEEP_S` of
+/// silence is left on both sides. Any sound inside a pause (whisper, a single
+/// syllable) breaks the run, so nothing audible is removed. Recordings without
+/// a clear gap between floor and speech are returned unchanged.
+pub fn compress_silence(audio: &[f32]) -> Vec<f32> {
+    let fr = SAMPLE_RATE / 100;
+    let db = frame_db(audio);
+    if db.len() < 2 * (SILENCE_MIN_S * 100.0) as usize {
+        return audio.to_vec();
+    }
+    let mut sorted = db.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let pct = |p: f32| sorted[((sorted.len() - 1) as f32 * p) as usize];
+    let (floor, speech) = (pct(0.10), pct(0.90));
+    let thr = (floor + SILENCE_ABOVE_FLOOR_DB).min(speech - SILENCE_BELOW_SPEECH_DB);
+    if thr <= floor {
+        return audio.to_vec();
+    }
+
+    let min_frames = (SILENCE_MIN_S * 100.0) as usize;
+    let keep = samples(SILENCE_KEEP_S);
+    let mut out = Vec::with_capacity(audio.len());
+    let mut copied = 0; // samples of `audio` handled so far
+    let mut i = 0;
+    while i < db.len() {
+        if db[i] > thr {
+            i += 1;
+            continue;
+        }
+        let j = (i..db.len()).find(|&k| db[k] > thr).unwrap_or(db.len());
+        if j - i >= min_frames {
+            let (s, e) = (i * fr, (j * fr).min(audio.len()));
+            out.extend_from_slice(&audio[copied..s + keep]);
+            copied = e - keep;
+        }
+        i = j;
+    }
+    out.extend_from_slice(&audio[copied..]);
+    out
+}
+
 fn voiced_secs(mask: &[bool], t0: f32, t1: f32) -> f32 {
     let i0 = ((t0.max(0.0)) * 100.0) as usize;
     let i1 = ((t1.max(0.0) * 100.0) as usize).min(mask.len());
@@ -363,4 +426,57 @@ mod tests {
         let err = transcribe(&a, |_| Err(anyhow::anyhow!("boom"))).unwrap_err();
         assert!(err.to_string().contains("chunk 1"), "got: {err}");
     }
+
+    fn tone(secs_: f32, amp: f32) -> Vec<f32> {
+        (0..samples(secs_))
+            .map(|i| amp * (i as f32 * 0.3).sin())
+            .collect()
+    }
+
+    fn noise(secs_: f32, amp: f32) -> Vec<f32> {
+        // Deterministic pseudo-noise floor.
+        let mut x: u32 = 12345;
+        (0..samples(secs_))
+            .map(|_| {
+                x = x.wrapping_mul(1103515245).wrapping_add(12345);
+                amp * ((x >> 16) as f32 / 32768.0 - 1.0)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn compress_silence_shortens_long_pause_only() {
+        let mut a = tone(5.0, 0.1);
+        a.extend(noise(6.0, 1e-4)); // long pause -> 0.8 s
+        a.extend(tone(5.0, 0.1));
+        a.extend(noise(1.0, 1e-4)); // short pause -> kept
+        a.extend(tone(5.0, 0.1));
+        let out = compress_silence(&a);
+        let removed = secs(a.len() - out.len());
+        assert!((removed - (6.0 - 2.0 * SILENCE_KEEP_S)).abs() < 0.05, "removed {removed}");
+    }
+
+    #[test]
+    fn compress_silence_keeps_whisper_inside_pause() {
+        let mut a = tone(5.0, 0.1);
+        a.extend(noise(3.0, 1e-4));
+        a.extend(tone(2.0, 0.003)); // whisper: ~30 dB below speech, far above floor
+        a.extend(noise(3.0, 1e-4));
+        a.extend(tone(5.0, 0.1));
+        let out = compress_silence(&a);
+        let removed = secs(a.len() - out.len());
+        // Both 3 s pauses shortened, whisper untouched.
+        assert!((removed - 2.0 * (3.0 - 2.0 * SILENCE_KEEP_S)).abs() < 0.05, "removed {removed}");
+        let whisper_frames = frame_db(&out).iter().filter(|&&d| d > -60.0 && d < -45.0).count();
+        assert!(whisper_frames >= 195, "whisper frames {whisper_frames}");
+    }
+
+    #[test]
+    fn compress_silence_leaves_flat_audio_alone() {
+        let a = noise(10.0, 0.01);
+        assert_eq!(compress_silence(&a).len(), a.len());
+        let b = tone(10.0, 0.1);
+        assert_eq!(compress_silence(&b).len(), b.len());
+    }
+
 }
