@@ -774,11 +774,9 @@ pub fn get_default_settings() -> AppSettings {
         ShortcutBinding {
             id: "cancel".to_string(),
             name: "Cancel".to_string(),
-            // Unbound by default: Escape is used by too many apps to double as
-            // "throw away my dictation". Cancel via the overlay X or tray menu.
-            description: "Cancels the current recording or transcription.".to_string(),
-            default_binding: String::new(),
-            current_binding: String::new(),
+            description: "Cancels the current recording.".to_string(),
+            default_binding: "escape".to_string(),
+            current_binding: "escape".to_string(),
         },
     );
 
