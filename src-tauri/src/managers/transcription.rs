@@ -74,6 +74,11 @@ pub struct TranscriptionManager {
     watcher_handle: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
     is_loading: Arc<Mutex<bool>>,
     loading_condvar: Arc<Condvar>,
+    /// Set by the user (overlay X / tray "Cancel") to abort the transcription
+    /// in flight. Checked between Parakeet windows and before output is used.
+    cancel_requested: Arc<AtomicBool>,
+    /// True while `transcribe()` holds the engine.
+    in_flight: Arc<AtomicBool>,
 }
 
 impl TranscriptionManager {
@@ -88,6 +93,8 @@ impl TranscriptionManager {
             watcher_handle: Arc::new(Mutex::new(None)),
             is_loading: Arc::new(Mutex::new(false)),
             loading_condvar: Arc::new(Condvar::new()),
+            cancel_requested: Arc::new(AtomicBool::new(false)),
+            in_flight: Arc::new(AtomicBool::new(false)),
         };
 
         // Start the idle watcher
@@ -239,6 +246,24 @@ impl TranscriptionManager {
     }
 
     /// Unloads the model immediately if the setting is enabled and the model is loaded
+    /// Arm cancellation for a new transcription (clears any stale request).
+    pub fn reset_cancel(&self) {
+        self.cancel_requested.store(false, Ordering::SeqCst);
+    }
+
+    /// Ask the transcription in flight (if any) to stop as soon as possible.
+    pub fn request_cancel(&self) {
+        self.cancel_requested.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancel_requested(&self) -> bool {
+        self.cancel_requested.load(Ordering::SeqCst)
+    }
+
+    pub fn is_transcribing(&self) -> bool {
+        self.in_flight.load(Ordering::SeqCst)
+    }
+
     pub fn maybe_unload_immediately(&self, context: &str) {
         let settings = get_settings(&self.app_handle);
         if settings.model_unload_timeout == ModelUnloadTimeout::Immediately
@@ -532,6 +557,15 @@ impl TranscriptionManager {
             // Release the lock before transcribing — no mutex held during the engine call
             drop(engine_guard);
 
+            self.in_flight.store(true, Ordering::SeqCst);
+            struct InFlight<'a>(&'a AtomicBool);
+            impl Drop for InFlight<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::SeqCst);
+                }
+            }
+            let _in_flight = InFlight(&self.in_flight);
+
             let transcribe_result = catch_unwind(AssertUnwindSafe(
                 || -> Result<transcribe_rs::TranscriptionResult> {
                     match &mut engine {
@@ -572,7 +606,11 @@ impl TranscriptionManager {
                                 timestamp_granularity: Some(TimestampGranularity::Word),
                                 ..Default::default()
                             };
+                            let cancel = Arc::clone(&self.cancel_requested);
                             let text = parakeet_longform::transcribe(&audio, |chunk| {
+                                if cancel.load(Ordering::SeqCst) {
+                                    return Err(anyhow::anyhow!("Transcription cancelled"));
+                                }
                                 parakeet_engine
                                     .transcribe_with(chunk, &params)
                                     .map(|r| {

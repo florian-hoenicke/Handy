@@ -29,9 +29,16 @@ pub fn cancel_current_operation(app: &AppHandle) {
     change_tray_icon(app, crate::tray::TrayIconState::Idle);
     hide_recording_overlay(app);
 
-    // Unload model if immediate unload is enabled
+    // Abort a transcription in flight; its task discards the result
+    // (no paste) and keeps the recording in history.
     let tm = app.state::<Arc<TranscriptionManager>>();
-    tm.maybe_unload_immediately("cancellation");
+    tm.request_cancel();
+
+    // Unload model if immediate unload is enabled. Never while a transcription
+    // holds the engine; the transcription task unloads after it stops.
+    if !tm.is_transcribing() {
+        tm.maybe_unload_immediately("cancellation");
+    }
 
     // Notify coordinator so it can keep lifecycle state coherent.
     if let Some(coordinator) = app.try_state::<TranscriptionCoordinator>() {

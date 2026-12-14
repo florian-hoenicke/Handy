@@ -13,7 +13,7 @@ use crate::utils::{
 };
 use crate::TranscriptionCoordinator;
 use ferrous_opencc::{config::BuiltinConfig, OpenCC};
-use log::{debug, error, warn};
+use log::{debug, error, info, warn};
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -501,6 +501,9 @@ impl ShortcutAction for TranscribeAction {
         let tm = Arc::clone(&app.state::<Arc<TranscriptionManager>>());
         let hm = Arc::clone(&app.state::<Arc<HistoryManager>>());
 
+        // Arm cancellation before the overlay (with its X) appears.
+        tm.reset_cancel();
+
         change_tray_icon(app, TrayIconState::Transcribing);
         show_transcribing_overlay(app);
 
@@ -571,6 +574,24 @@ impl ShortcutAction for TranscribeAction {
                         }
                     };
 
+                    if tm.is_cancel_requested() {
+                        // User aborted: keep the recording (and any finished
+                        // text) in history so it can be retried, but paste nothing.
+                        info!("Transcription cancelled by user; result discarded");
+                        if wav_saved {
+                            let text = transcription_result.unwrap_or_default();
+                            if let Err(err) =
+                                hm.save_entry(file_name, text, post_process, None, None)
+                            {
+                                error!("Failed to save cancelled history entry: {}", err);
+                            }
+                        }
+                        tm.maybe_unload_immediately("cancellation");
+                        utils::hide_recording_overlay(&ah);
+                        change_tray_icon(&ah, TrayIconState::Idle);
+                        return;
+                    }
+
                     match transcription_result {
                         Ok(transcription) => {
                             debug!(
@@ -599,7 +620,10 @@ impl ShortcutAction for TranscribeAction {
                                 }
                             }
 
-                            if processed.final_text.is_empty() {
+                            if processed.final_text.is_empty() || tm.is_cancel_requested() {
+                                if tm.is_cancel_requested() {
+                                    info!("Cancelled during post-processing; not pasting");
+                                }
                                 utils::hide_recording_overlay(&ah);
                                 change_tray_icon(&ah, TrayIconState::Idle);
                             } else {

@@ -102,16 +102,15 @@ const RecordingOverlay: React.FC = () => {
       </div>
 
       <div className="overlay-right">
-        {state === "recording" && (
-          <div
-            className="cancel-button"
-            onClick={() => {
-              commands.cancelOperation();
-            }}
-          >
-            <CancelIcon />
-          </div>
-        )}
+        {/* Cancels recording, transcription and post-processing alike */}
+        <div
+          className="cancel-button"
+          onClick={() => {
+            commands.cancelOperation();
+          }}
+        >
+          <CancelIcon />
+        </div>
       </div>
     </div>
   );
